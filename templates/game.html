@@ -1,0 +1,52 @@
+﻿<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>房间 {{ room_code }} - 德州扑克</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}" />
+</head>
+<body class="game-body">
+  <button id="leave-btn" class="leave-btn">退出房间</button>
+  <div class="room-code-corner">房间码：<span id="room-code">{{ room_code }}</span></div>
+
+  <main class="table-wrap">
+    <section class="community-area">
+      <div class="title-row">
+        <h2>公共牌</h2>
+        <span id="phase-text" class="phase-text">waiting</span>
+      </div>
+      <div id="community-cards" class="card-row"></div>
+      <p class="pot">底池：<strong id="pot-value">0</strong></p>
+      <p id="status-text" class="status-text"></p>
+      <p id="result-text" class="result-text"></p>
+    </section>
+
+    <section class="players-section">
+      <div id="players-list" class="players-list"></div>
+    </section>
+
+    <section class="bottom-panel">
+      <div class="actions" id="actions-panel">
+        <button id="ready-btn" class="primary">准备</button>
+        <div id="action-buttons" class="hidden">
+          <button data-action="check">过牌</button>
+          <button data-action="fold">弃牌</button>
+          <button data-action="call">跟注</button>
+          <input id="raise-amount" type="number" min="0" placeholder="加注到" />
+          <button id="raise-btn" data-action="raise">加注</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="room-info" id="room-info"></div>
+
+  <script>
+    window.__ROOM_CODE__ = "{{ room_code }}";
+    window.__PLAYER_ID__ = "{{ player_id }}";
+  </script>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js" crossorigin="anonymous"></script>
+  <script src="{{ url_for('static', filename='js/game.js') }}"></script>
+</body>
+</html>
