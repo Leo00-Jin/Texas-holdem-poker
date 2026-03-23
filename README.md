@@ -56,3 +56,5 @@ python app.py
 - Extended room snapshot data for result rendering between hands.
 - Added lobby management socket events (`gift_chips`, `kick_player`, `transfer_host`).
 - Extended join API for reconnect-by-name workflow.
+
+nihao
