@@ -1,4 +1,4 @@
-﻿(() => {
+(() => {
   const storageKey = "poker_player_id";
   const storage = window.sessionStorage;
 
@@ -32,10 +32,20 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    const data = await resp.json();
-    if (!resp.ok || !data.ok) {
-      throw new Error(data.error || "请求失败");
+
+    let data = {};
+    try {
+      data = await resp.json();
+    } catch (_) {
+      data = { ok: false, error: "请求失败" };
     }
+
+    if (!resp.ok || !data.ok) {
+      const err = new Error(data.error || "请求失败");
+      Object.assign(err, data);
+      throw err;
+    }
+
     return data;
   }
 
@@ -62,7 +72,7 @@
       codeCorner.textContent = `房间已创建：${data.room_code}`;
       setTimeout(() => {
         location.href = `/room/${data.room_code}?player_id=${encodeURIComponent(data.player_id)}`;
-      }, 450);
+      }, 350);
     } catch (err) {
       errorText.textContent = err.message;
     }
@@ -84,6 +94,28 @@
       storage.setItem(storageKey, data.player_id);
       location.href = `/room/${data.room_code}?player_id=${encodeURIComponent(data.player_id)}`;
     } catch (err) {
+      if (err.can_reconnect && err.existing_player_id) {
+        const shouldReconnect = confirm(`${err.message}\n\n点击“确定”将以该玩家身份重连。`);
+        if (!shouldReconnect) {
+          errorText.textContent = err.message;
+          return;
+        }
+
+        try {
+          const data = await postJson("/api/join_room", {
+            ...payload,
+            reconnect: true,
+            player_id: err.existing_player_id,
+          });
+          storage.setItem(storageKey, data.player_id);
+          location.href = `/room/${data.room_code}?player_id=${encodeURIComponent(data.player_id)}`;
+          return;
+        } catch (retryErr) {
+          errorText.textContent = retryErr.message;
+          return;
+        }
+      }
+
       errorText.textContent = err.message;
     }
   });

@@ -1,4 +1,4 @@
-﻿import itertools
+import itertools
 import random
 import string
 import threading
@@ -76,6 +76,10 @@ class Room:
     game_active: bool = False
     last_result: str = ""
     last_showdown: Dict[str, List[Tuple[int, str]]] = field(default_factory=dict)
+    last_community_cards: List[Tuple[int, str]] = field(default_factory=list)
+    last_player_cards: Dict[str, List[Tuple[int, str]]] = field(default_factory=dict)
+    last_winner_ids: Set[str] = field(default_factory=set)
+    last_folded_ids: Set[str] = field(default_factory=set)
 
 
 rooms: Dict[str, Room] = {}
@@ -121,6 +125,21 @@ def get_player_by_seat(room: Room, seat: int) -> Optional[Player]:
         if player.seat == seat:
             return player
     return None
+
+
+def remove_player_from_room(room: Room, player_id: str) -> Optional[Player]:
+    removed = get_player(room, player_id)
+    if removed is None:
+        return None
+
+    room.players = [item for item in room.players if item.id != player_id]
+    for idx, item in enumerate(room.players):
+        item.seat = idx
+
+    if room.players and room.host_id == player_id:
+        room.host_id = room.players[0].id
+
+    return removed
 
 
 def sort_seats_clockwise(seats: List[int], start_seat: Optional[int]) -> List[int]:
@@ -279,6 +298,10 @@ def setup_new_hand(room: Room) -> bool:
 
     room.last_showdown = {}
     room.last_result = ""
+    room.last_community_cards = []
+    room.last_player_cards = {}
+    room.last_winner_ids.clear()
+    room.last_folded_ids.clear()
 
     for player in room.players:
         player.hand = []
@@ -457,9 +480,27 @@ def evaluate_7(cards: List[Tuple[int, str]]) -> Tuple[Tuple[int, ...], str]:
     return best_rank, best_name
 
 
-def end_hand(room: Room, result_text: str, reveal_cards: Optional[Dict[str, List[Tuple[int, str]]]] = None) -> None:
+def end_hand(
+    room: Room,
+    result_text: str,
+    reveal_cards: Optional[Dict[str, List[Tuple[int, str]]]] = None,
+    winner_ids: Optional[Set[str]] = None,
+) -> None:
+    snapshot_cards = reveal_cards or {
+        player.id: list(player.hand)
+        for player in room.players
+        if player.in_hand and player.hand
+    }
+
     room.last_result = result_text
-    room.last_showdown = reveal_cards or {}
+    room.last_showdown = dict(snapshot_cards)
+    room.last_player_cards = dict(snapshot_cards)
+    room.last_community_cards = list(room.community_cards)
+    room.last_winner_ids = set(winner_ids or set())
+    room.last_folded_ids = {
+        player.id for player in room.players if player.in_hand and player.folded
+    }
+
     reset_for_waiting(room)
     room.status_message = "本局已结束，等待所有玩家重新准备"
 
@@ -469,12 +510,18 @@ def settle_if_single_player_left(room: Room) -> bool:
     if len(remaining) != 1:
         return False
 
+    reveal_cards = {
+        player.id: list(player.hand)
+        for player in room.players
+        if player.in_hand and player.hand
+    }
+
     winner = remaining[0]
-    winner.chips += room.pot
     pot_value = room.pot
+    winner.chips += room.pot
     room.pot = 0
     result = f"{winner.name} 因其他玩家弃牌，赢得底池 {pot_value}"
-    end_hand(room, result)
+    end_hand(room, result, reveal_cards, winner_ids={winner.id})
     return True
 
 
@@ -485,12 +532,15 @@ def run_showdown(room: Room) -> None:
         return
 
     evaluated = []
-    reveal_cards: Dict[str, List[Tuple[int, str]]] = {}
+    reveal_cards: Dict[str, List[Tuple[int, str]]] = {
+        player.id: list(player.hand)
+        for player in room.players
+        if player.in_hand and player.hand
+    }
 
     for player in contenders:
         rank_value, hand_name = evaluate_7(player.hand + room.community_cards)
         evaluated.append((rank_value, hand_name, player))
-        reveal_cards[player.id] = list(player.hand)
 
     rank_by_player = {item[2].id: item[0] for item in evaluated}
     contributors = [
@@ -524,19 +574,11 @@ def run_showdown(room: Room) -> None:
     total_pot = room.pot
     room.pot = 0
 
+    winner_ids = {player.id for player in contenders if gains[player.id] > 0}
     winner_names = [player.name for player in contenders if gains[player.id] > 0]
     winner_text = "、".join(winner_names) if winner_names else "无人"
-    community_text = " ".join(card_to_short_text(card) for card in room.community_cards)
-    showdown_text = "；".join(
-        f"{player.name}：[{hand_name}][{' '.join(card_to_short_text(card) for card in reveal_cards[player.id])}]"
-        for _, hand_name, player in evaluated
-    )
-    result = (
-        f"摊牌结束，底池 [{total_pot}] 已分配给{winner_text}。"
-        f"公共牌：[{community_text}]"
-        f"{showdown_text}"
-    )
-    end_hand(room, result, reveal_cards)
+    result = f"摊牌结束，底池 [{total_pot}] 已分配给{winner_text}。"
+    end_hand(room, result, reveal_cards, winner_ids=winner_ids)
 
 
 def advance_phase(room: Room) -> None:
@@ -604,79 +646,85 @@ def auto_progress_if_needed(room: Room) -> None:
 
 def handle_player_action(room: Room, player: Player, action: str, amount: Optional[int]) -> Optional[str]:
     if not room.game_active:
-        return "当前没有进行中的牌局"
+        return "??????????"
 
     if room.turn_seat != player.seat:
-        return "还没轮到你行动"
+        return "???????"
 
     if player.id not in room.pending_to_act:
-        return "你当前不需要行动"
+        return "????????"
 
     if player.folded or player.all_in or not player.in_hand:
-        return "当前状态不可行动"
+        return "????????"
 
     to_call = max(0, room.current_bet - player.current_bet)
 
     if action == "fold":
         player.folded = True
-        player.last_action = "弃牌"
+        player.last_action = "??"
         room.pending_to_act.discard(player.id)
 
     elif action == "check":
         if to_call != 0:
-            return "当前不能过牌"
-        player.last_action = "过牌"
+            return "??????"
+        player.last_action = "??"
         room.pending_to_act.discard(player.id)
 
     elif action == "call":
         if to_call == 0:
-            player.last_action = "过牌"
+            player.last_action = "??"
             room.pending_to_act.discard(player.id)
         else:
             posted = post_bet(room, player, to_call)
             if posted < to_call:
-                player.last_action = f"全下 {posted}"
+                player.last_action = f"?? {posted}"
             else:
-                player.last_action = f"跟注 {posted}"
+                player.last_action = f"?? {posted}"
             room.pending_to_act.discard(player.id)
 
     elif action == "raise":
         if amount is None:
-            return "加注需要输入数额"
+            return "????????"
 
         max_target = player.current_bet + player.chips
         if max_target <= room.current_bet:
-            return "你的筹码不足以加注"
+            return "?????????"
 
         if amount <= room.current_bet:
-            return "加注额必须高于当前最高下注"
+            return "?????????????"
 
         if amount > max_target:
-            return "加注额超过你的筹码"
-
-        min_target = room.current_bet + room.min_raise
-        if amount < min_target:
-            return f"最小加注到 {min_target}"
+            return "?????????"
 
         previous_current_bet = room.current_bet
+        previous_min_raise = room.min_raise
+        min_target = room.current_bet + room.min_raise
+
+        is_all_in_target = amount == max_target
+        if amount < min_target and not is_all_in_target:
+            return f"????? {min_target}"
+
         post_amount = amount - player.current_bet
         post_bet(room, player, post_amount)
 
         room.current_bet = amount
         raise_size = amount - previous_current_bet
-        if raise_size >= room.min_raise:
+        is_full_raise = raise_size >= previous_min_raise
+
+        if is_full_raise:
             room.min_raise = raise_size
-
-        player.last_action = f"加注到 {amount}"
-
-        room.pending_to_act = {
-            other.id
-            for other in room.players
-            if other.in_hand and not other.folded and not other.all_in and other.id != player.id
-        }
+            player.last_action = f"??? {amount}"
+            room.pending_to_act = {
+                other.id
+                for other in room.players
+                if other.in_hand and not other.folded and not other.all_in and other.id != player.id
+            }
+        else:
+            player.last_action = f"??? {amount}"
+            room.pending_to_act.discard(player.id)
 
     else:
-        return "未知操作"
+        return "????"
 
     if settle_if_single_player_left(room):
         return None
@@ -732,16 +780,32 @@ def serialize_room_state(room: Room, viewer_id: str) -> Dict:
     position_labels = assign_position_labels(room)
     ordered_players = build_players_order(room)
 
+    board_cards = room.community_cards if room.game_active else room.last_community_cards
+
     player_states = []
     for player in ordered_players:
-        if not room.game_active and player.id in room.last_showdown:
-            cards = [card_to_filename(card) for card in room.last_showdown[player.id]]
-        elif player.id == viewer_id:
-            cards = [card_to_filename(card) for card in player.hand]
-        elif room.game_active and player.in_hand and not player.folded:
-            cards = ["hidden", "hidden"]
+        if room.game_active:
+            if player.id == viewer_id:
+                cards = [card_to_filename(card) for card in player.hand]
+            elif player.in_hand and not player.folded:
+                cards = ["hidden", "hidden"]
+            else:
+                cards = []
         else:
-            cards = []
+            cards = [
+                card_to_filename(card)
+                for card in room.last_player_cards.get(player.id, [])
+            ]
+
+        is_winner = (not room.game_active) and (player.id in room.last_winner_ids)
+        result_dim = (
+            (not room.game_active)
+            and (player.id in room.last_player_cards)
+            and (
+                player.id in room.last_folded_ids
+                or (bool(room.last_winner_ids) and player.id not in room.last_winner_ids)
+            )
+        )
 
         player_states.append(
             {
@@ -759,6 +823,8 @@ def serialize_room_state(room: Room, viewer_id: str) -> Dict:
                 "last_action": player.last_action,
                 "cards": cards,
                 "is_turn": room.game_active and room.turn_seat == player.seat and player.id in room.pending_to_act,
+                "is_winner": is_winner,
+                "result_dim": result_dim,
             }
         )
 
@@ -766,12 +832,20 @@ def serialize_room_state(room: Room, viewer_id: str) -> Dict:
     required_call = 0
     min_raise_to = 0
     max_raise_to = 0
+    call_is_all_in = False
+    call_amount = 0
 
     if viewer and room.game_active:
         required_call = max(0, room.current_bet - viewer.current_bet)
         min_raise_to = room.current_bet + room.min_raise
         max_raise_to = viewer.current_bet + viewer.chips
         can_act = room.turn_seat == viewer.seat and viewer.id in room.pending_to_act
+
+        if required_call > 0 and viewer.chips <= required_call:
+            call_is_all_in = True
+            call_amount = viewer.chips
+        else:
+            call_amount = required_call
 
     return {
         "room_code": room.code,
@@ -782,7 +856,7 @@ def serialize_room_state(room: Room, viewer_id: str) -> Dict:
         "player_count": len(room.players),
         "phase": room.phase,
         "game_active": room.game_active,
-        "community_cards": [card_to_filename(card) for card in room.community_cards],
+        "community_cards": [card_to_filename(card) for card in board_cards],
         "pot": room.pot,
         "current_bet": room.current_bet,
         "status_message": room.status_message,
@@ -793,8 +867,11 @@ def serialize_room_state(room: Room, viewer_id: str) -> Dict:
             "can_ready": not room.game_active,
             "can_act": can_act,
             "required_call": required_call,
+            "call_amount": call_amount,
+            "call_is_all_in": call_is_all_in,
             "min_raise_to": min_raise_to,
             "max_raise_to": max_raise_to,
+            "viewer_is_host": viewer.id == room.host_id if viewer else False,
         },
     }
 
@@ -903,6 +980,7 @@ def join_room_api():
 
     room_code = (payload.get("room_code") or "").strip().upper()
     username = (payload.get("username") or "").strip()
+    reconnect = bool(payload.get("reconnect"))
     player_id = (payload.get("player_id") or "").strip() or generate_player_id()
 
     if not room_code:
@@ -924,12 +1002,35 @@ def join_room_api():
         if existing:
             return jsonify({"ok": True, "room_code": room.code, "player_id": existing.id})
 
+        same_name_player = next(
+            (player for player in room.players if player.name.lower() == username.lower()),
+            None,
+        )
+        if same_name_player is not None:
+            if reconnect:
+                return jsonify(
+                    {
+                        "ok": True,
+                        "room_code": room.code,
+                        "player_id": same_name_player.id,
+                        "reconnected": True,
+                    }
+                )
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": "用户名已存在，是否以该玩家身份重连？",
+                        "can_reconnect": True,
+                        "existing_player_id": same_name_player.id,
+                        "room_code": room.code,
+                    }
+                ),
+                409,
+            )
+
         if len(room.players) >= room.max_players:
             return jsonify({"ok": False, "error": "房间人数已满"}), 400
-
-        lower_names = {player.name.lower() for player in room.players}
-        if username.lower() in lower_names:
-            return jsonify({"ok": False, "error": "用户名已存在"}), 400
 
         new_player = Player(
             id=player_id,
@@ -1055,20 +1156,146 @@ def on_leave_room(data):
             emit("action_error", {"message": "玩家不存在"})
             return
 
-        room.players = [item for item in room.players if item.id != player_id]
-        for idx, item in enumerate(room.players):
-            item.seat = idx
+        removed = remove_player_from_room(room, player_id)
+        if removed is None:
+            emit("action_error", {"message": "玩家不存在"})
+            return
 
         if not room.players:
             del rooms[room.code]
             emit("left_room", {"ok": True, "room_deleted": True})
             return
 
-        if room.host_id == player_id:
-            room.host_id = room.players[0].id
-
         room.status_message = f"{player.name} 退出了房间"
         emit("left_room", {"ok": True, "room_deleted": False})
+        broadcast_room_state(room)
+
+
+@socketio.on("gift_chips")
+def on_gift_chips(data):
+    payload = data or {}
+    room_code = (payload.get("room_code") or "").strip().upper()
+    from_player_id = (payload.get("player_id") or "").strip()
+    to_player_id = (payload.get("to_player_id") or "").strip()
+    amount_raw = payload.get("amount")
+
+    try:
+        amount = int(amount_raw)
+    except (TypeError, ValueError):
+        emit("action_error", {"message": "赠送数额格式错误"})
+        return
+
+    with state_lock:
+        room = rooms.get(room_code)
+        if room is None:
+            emit("action_error", {"message": "房间不存在"})
+            return
+
+        if room.game_active:
+            emit("action_error", {"message": "牌局进行中不可赠送"})
+            return
+
+        sender = get_player(room, from_player_id)
+        target = get_player(room, to_player_id)
+        if sender is None or target is None:
+            emit("action_error", {"message": "玩家不存在"})
+            return
+        if sender.id == target.id:
+            emit("action_error", {"message": "不能给自己赠送筹码"})
+            return
+        if amount <= 0:
+            emit("action_error", {"message": "赠送数额必须大于 0"})
+            return
+        if sender.chips < amount:
+            emit("action_error", {"message": "筹码不足"})
+            return
+
+        sender.chips -= amount
+        target.chips += amount
+        room.status_message = f"{sender.name} 向 {target.name} 赠送了 {amount} 筹码"
+        broadcast_room_state(room)
+
+
+@socketio.on("kick_player")
+def on_kick_player(data):
+    payload = data or {}
+    room_code = (payload.get("room_code") or "").strip().upper()
+    host_id = (payload.get("player_id") or "").strip()
+    target_id = (payload.get("target_player_id") or "").strip()
+
+    with state_lock:
+        room = rooms.get(room_code)
+        if room is None:
+            emit("action_error", {"message": "房间不存在"})
+            return
+
+        if room.game_active:
+            emit("action_error", {"message": "牌局进行中不可踢人"})
+            return
+
+        if room.host_id != host_id:
+            emit("action_error", {"message": "只有房主可踢人"})
+            return
+
+        if target_id == host_id:
+            emit("action_error", {"message": "不能踢出自己"})
+            return
+
+        target = get_player(room, target_id)
+        if target is None:
+            emit("action_error", {"message": "目标玩家不存在"})
+            return
+
+        target_sid = target.sid
+        target_name = target.name
+        removed = remove_player_from_room(room, target_id)
+        if removed is None:
+            emit("action_error", {"message": "目标玩家不存在"})
+            return
+
+        if target_sid:
+            socketio.emit("kicked", {"message": "你已被房主移出房间"}, room=target_sid)
+
+        if not room.players:
+            del rooms[room.code]
+            return
+
+        room.status_message = f"{target_name} 已被房主移出房间"
+        broadcast_room_state(room)
+
+
+@socketio.on("transfer_host")
+def on_transfer_host(data):
+    payload = data or {}
+    room_code = (payload.get("room_code") or "").strip().upper()
+    host_id = (payload.get("player_id") or "").strip()
+    target_id = (payload.get("target_player_id") or "").strip()
+
+    with state_lock:
+        room = rooms.get(room_code)
+        if room is None:
+            emit("action_error", {"message": "房间不存在"})
+            return
+
+        if room.game_active:
+            emit("action_error", {"message": "牌局进行中不可转让房主"})
+            return
+
+        if room.host_id != host_id:
+            emit("action_error", {"message": "只有房主可转让"})
+            return
+
+        if target_id == host_id:
+            emit("action_error", {"message": "目标玩家不能是自己"})
+            return
+
+        target = get_player(room, target_id)
+        if target is None:
+            emit("action_error", {"message": "目标玩家不存在"})
+            return
+
+        room.host_id = target.id
+        room.status_message = f"房主已转让给 {target.name}"
         broadcast_room_state(room)
 
 
