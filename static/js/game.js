@@ -68,6 +68,17 @@
     }
   }
 
+  function buildStatusLabel(state, p) {
+    if (state.game_active) {
+      if (p.folded) return "已弃牌";
+      if (p.is_turn) return "行动中";
+      if (!p.connected) return "离线";
+      return "等待中";
+    }
+    if (p.ready) return "已准备";
+    return p.connected ? "等待中" : "离线";
+  }
+
   function renderPlayers(state) {
     playersEl.innerHTML = "";
     const viewerIsHost = !!state.controls.viewer_is_host;
@@ -97,22 +108,21 @@
         `;
       }
 
+      const statusLabel = buildStatusLabel(state, p);
       card.innerHTML = `
-        ${menuHtml}
-        <div class="player-top">
-          <div class="avatar-line">
+        <div class="player-left">
+          ${menuHtml}
+          <div class="avatar-row">
             <div class="avatar">${playerAvatar(p.name)}</div>
-            <div class="player-main">
-              <div class="player-name">${p.name}${p.is_host ? " [房主]" : ""}</div>
-              <div class="player-tags">位置: ${p.position} ${p.connected ? "| 在线" : "| 离线"}</div>
-            </div>
+            <div class="player-name">${p.name}${p.is_host ? " [房主]" : ""}</div>
           </div>
-          <div class="player-cards side" id="cards-${p.id}"></div>
+          <div class="player-tags">${p.position} | ${p.connected ? "在线" : "离线"}</div>
+          <div class="player-chip">总筹码: ${p.chips}</div>
         </div>
-        <div class="player-meta">
-          <div>总筹码: ${p.chips}</div>
-          <div>本轮下注: ${p.current_bet}</div>
-          <div>状态: ${p.folded && state.game_active ? "已弃牌" : (p.last_action || (p.ready ? "已准备" : "等待中"))}</div>
+        <div class="player-middle" id="cards-${p.id}"></div>
+        <div class="player-right">
+          <div class="player-state-badge">${statusLabel}</div>
+          <div class="player-bet-value">${p.current_bet}</div>
         </div>
       `;
 

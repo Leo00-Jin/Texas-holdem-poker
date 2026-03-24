@@ -1,5 +1,5 @@
 # Online Texas Hold'em (Flask + SocketIO)
-# Version 2.1
+# Version 2.2
 
 ## Run
 
@@ -17,6 +17,35 @@ pip install -r requirements.txt
 python app.py
 ```
 
+## 2.2 Changelog
+
+### Player card layout
+- Reworked `player-card` into 3 sections: left / middle / right.
+- Left section now contains avatar, username, position + online state, and total chips.
+- Moved the 3-dot menu button to the top-right of the left section.
+- Middle section is dedicated to player hole cards.
+- Right section shows larger current-round bet amount, with status badge at top-right.
+
+### Bottom operation panel / mobile behavior
+- Made `bottom-panel` fixed to the bottom of the page at all times.
+- Center-aligned main action buttons (`check`, `fold`, `call`).
+- On mobile, changed `room-info` from fixed to normal flow layout and placed it after player list.
+
+### Status / text fixes
+- Fixed intermittent status text showing `?` by replacing placeholder backend messages with explicit text.
+- Added waiting-room status text format before game start: `a/b名玩家已准备`.
+
+### Layering and visibility
+- Increased room-code corner z-index so room code will not be covered by player list/cards.
+
+### Join / reconnect / leave flow improvements
+- Allowed join/reconnect/leave during an active game.
+- Mid-game joiners enter room immediately but wait for next hand to participate.
+- Mid-game leavers are treated as fold for the current hand.
+- Added cleanup for `pending_leave` players when a hand ends to avoid blocking next-hand ready/start checks.
+- Updated start-hand readiness checks to use active (non-pending-leave) players only.
+- Added rejoin path for players previously marked `pending_leave` (reuse existing player identity instead of creating duplicate player records).
+
 ## 2.1 Changelog
 
 ### Lobby / Pre-game
@@ -32,7 +61,7 @@ python app.py
 - Changed `bottom-panel` to sticky.
 - Moved hole cards to the right side of player info.
 - Added raise slider row with fixed slider width.
-- Added quick raise markers: `1/3 pot`, `1/2 pot`, `full pot`.
+- Added quick raise markers: `1/3 pot`, `1/2 pot`, `full pot`. 
 - Added two-way sync between raise slider and numeric input.
 - Added min/max edge labels for raise slider.
 - Fixed menu positioning so 3-dot button stays at top-right after menu opens.
@@ -56,5 +85,3 @@ python app.py
 - Extended room snapshot data for result rendering between hands.
 - Added lobby management socket events (`gift_chips`, `kick_player`, `transfer_host`).
 - Extended join API for reconnect-by-name workflow.
-
-nihao
