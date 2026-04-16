@@ -1,5 +1,5 @@
 # Online Texas Hold'em (Flask + SocketIO)
-# Version 2.2
+# Version 2.3
 
 ## Run
 
@@ -16,6 +16,45 @@ pip install -r requirements.txt
 ```bash
 python app.py
 ```
+
+## 2.3 Changelog
+
+### Action status / tone system
+- Added per-player action status labels in-game: `waiting`, `check`, `bet`, `call`, `raise`, `3-bet+`, `all-in`, `fold`.
+- Added backend-driven status tones via `status_tone` and frontend badge color mapping.
+- Added deep-red highlight for re-raises (`3-bet/4-bet/...`) and stronger all-in glow effect.
+
+### Player order / showdown presentation
+- Changed in-hand ordering to start from UTG (first actor) and keep dealer at the end of the cycle.
+- Folded players are now pushed to the tail and sorted by fold timing (earlier fold appears lower).
+- Added hand-order snapshot persistence so order remains stable in result view after showdown.
+- Result dimming now only applies to folded players; showdown losers are no longer dimmed.
+
+### Side-pot settlement messaging
+- Reworked showdown result text to compact single-line segments:
+  - Main pot winners and per-player gains
+  - Side pot winners and per-player gains with side-pot winner marker
+
+### All-in runout + card reveal animation
+- Added backend all-in runout flow: auto-reveal hole cards and delayed board runout when no player can act.
+- Added new state fields:
+  - `hand_number`
+  - `runout_start_board_count`
+- Added per-card flip-style reveal animation on frontend for both board and hole-card reveals.
+
+### Raise slider / input behavior
+- Raise slider now snaps to integer multiples of big blind only.
+- Numeric raise input remains free-form (backend validation unchanged).
+
+### Mobile layout + room interactions
+- On mobile, moved room code to top of `room-info` and leave button to bottom of `room-info`.
+- Compressed `community-area` spacing/card size on mobile for better viewport usage.
+- Added leave-room confirmation dialog.
+- Added one-click room-code copy with feedback text.
+
+### Room lifecycle
+- Added offline timestamp tracking per player.
+- Added background room reaper: when all players in a room stay offline for over 30 minutes, room is auto-disbanded.
 
 ## 2.2 Changelog
 

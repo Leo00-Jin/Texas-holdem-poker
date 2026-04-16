@@ -1,4 +1,4 @@
-﻿(() => {
+(() => {
   const roomCode = window.__ROOM_CODE__;
   const playerId = window.__PLAYER_ID__;
 
@@ -8,9 +8,11 @@
   const statusEl = document.getElementById("status-text");
   const resultEl = document.getElementById("result-text");
   const playersEl = document.getElementById("players-list");
-  const roomInfoEl = document.getElementById("room-info");
+  const roomInfoContentEl = document.getElementById("room-info-content");
   const readyBtn = document.getElementById("ready-btn");
   const leaveBtn = document.getElementById("leave-btn");
+  const copyRoomCodeBtn = document.getElementById("copy-room-code");
+  const copyFeedbackEl = document.getElementById("copy-room-feedback");
   const actionButtons = document.getElementById("action-buttons");
   const raiseSlider = document.getElementById("raise-slider");
   const raiseInput = document.getElementById("raise-amount");
@@ -19,7 +21,23 @@
   const raiseMaxLabel = document.getElementById("raise-max-label");
 
   const socket = typeof window.io === "function" ? window.io() : null;
+  const allowedTones = new Set(["neutral", "blue", "orange", "amber", "red", "deep-red", "all-in", "option"]);
+
   let lastState = null;
+  let copyFeedbackTimer = null;
+  let revealHandKey = null;
+  const revealedCardKeys = new Set();
+  const BOARD_BACK_DELAY_MS = 210;
+  const CARD_FLIP_MS = 420;
+  const FLOP_BACK_STAGGER_MS = 120;
+  let boardRevealTimers = [];
+  let boardAnimationState = { targetSignature: "", inFlight: false };
+  let sliderMeta = {
+    hasOptions: false,
+    min: 0,
+    max: 0,
+    step: 1,
+  };
 
   function safeEmit(event, payload) {
     if (!socket) return;
@@ -30,16 +48,85 @@
     return Math.max(min, Math.min(max, value));
   }
 
-  function cardNode(cardValue) {
+  function ceilToStep(value, step) {
+    return Math.ceil(value / step) * step;
+  }
+
+  function floorToStep(value, step) {
+    return Math.floor(value / step) * step;
+  }
+
+  function roundToStep(value, step) {
+    return Math.round(value / step) * step;
+  }
+
+  function isCardReveal(prevCard, nextCard) {
+    if (!nextCard || nextCard === "hidden") return false;
+    if (!prevCard || prevCard === "hidden") return true;
+    return prevCard !== nextCard;
+  }
+
+  function currentHandKey(state) {
+    const handNo = Number(state && state.hand_number);
+    if (!Number.isFinite(handNo)) return "unknown";
+    return String(handNo);
+  }
+
+  function shouldAnimateReveal(zone, handKey, index, prevCard, nextCard) {
+    if (!isCardReveal(prevCard, nextCard)) return false;
+    const key = `${handKey}:${zone}:${index}:${nextCard}`;
+    if (revealedCardKeys.has(key)) return false;
+    revealedCardKeys.add(key);
+    return true;
+  }
+
+  function clearBoardRevealTimers() {
+    for (const timerId of boardRevealTimers) {
+      clearTimeout(timerId);
+    }
+    boardRevealTimers = [];
+  }
+
+  function queueBoardTimer(callback, delayMs) {
+    const timerId = setTimeout(() => {
+      boardRevealTimers = boardRevealTimers.filter((id) => id !== timerId);
+      callback();
+    }, delayMs);
+    boardRevealTimers.push(timerId);
+  }
+
+  function statusToneClass(tone) {
+    const safeTone = allowedTones.has(tone) ? tone : "neutral";
+    return `tone-${safeTone}`;
+  }
+
+  function cardNode(cardValue, options = {}) {
+    const animate = !!options.animate;
+    const backIntro = !!options.backIntro;
+
     if (cardValue === "hidden") {
       const hidden = document.createElement("div");
       hidden.className = "hidden-card";
+      if (animate) hidden.classList.add("card-reveal");
+      if (backIntro) hidden.classList.add("card-back-intro");
       return hidden;
     }
+
+    const wrapper = document.createElement("div");
+    wrapper.className = "playing-card";
+    if (animate) wrapper.classList.add("card-reveal");
+
     const img = document.createElement("img");
     img.src = `/static/${cardValue}`;
     img.alt = cardValue;
-    return img;
+    wrapper.appendChild(img);
+    return wrapper;
+  }
+
+  function communityPlaceholderNode() {
+    const placeholder = document.createElement("div");
+    placeholder.className = "community-card-placeholder";
+    return placeholder;
   }
 
   function playerAvatar(name) {
@@ -49,12 +136,13 @@
   function setRaiseValue(value) {
     const min = Number(raiseSlider.min || 0);
     const max = Number(raiseSlider.max || 0);
+    if (max < min) return;
     const next = clamp(Math.round(value), min, max);
     raiseSlider.value = String(next);
     raiseInput.value = String(next);
   }
 
-  function updateRaiseMarks(state, minRaise, maxRaise) {
+  function updateRaiseMarks(state, minRaise, maxRaise, step) {
     const marks = actionButtons.querySelectorAll(".raise-mark");
     const pot = Number(state.pot || 0);
     const currentBet = Number(state.current_bet || 0);
@@ -62,26 +150,28 @@
     for (const mark of marks) {
       const fraction = Number(mark.dataset.potFraction || 0);
       const raw = currentBet + pot * fraction;
-      const target = clamp(Math.round(raw), minRaise, maxRaise);
-      mark.dataset.target = String(target);
+      const clamped = clamp(Math.round(raw), minRaise, maxRaise);
+      const stepped = clamp(roundToStep(clamped, step), minRaise, maxRaise);
+      mark.dataset.target = String(stepped);
       mark.disabled = !(maxRaise >= minRaise);
     }
   }
 
-  function buildStatusLabel(state, p) {
+  function fallbackStatusLabel(state, p) {
     if (state.game_active) {
-      if (p.folded) return "已弃牌";
-      if (p.is_turn) return "行动中";
-      if (!p.connected) return "离线";
-      return "等待中";
+      if (p.is_turn) return "option";
+      if (p.folded) return "fold";
+      if (p.all_in) return "all-in";
+      return "waiting";
     }
-    if (p.ready) return "已准备";
-    return p.connected ? "等待中" : "离线";
+    if (p.ready) return "ready";
+    return p.connected ? "waiting" : "offline";
   }
 
-  function renderPlayers(state) {
+  function renderPlayers(state, prevState) {
     playersEl.innerHTML = "";
     const viewerIsHost = !!state.controls.viewer_is_host;
+    const prevPlayerMap = new Map((prevState && prevState.players ? prevState.players : []).map((p) => [p.id, p]));
 
     for (const p of state.players) {
       const card = document.createElement("div");
@@ -108,7 +198,11 @@
         `;
       }
 
-      const statusLabel = buildStatusLabel(state, p);
+      const statusLabel = p.status_label || fallbackStatusLabel(state, p);
+      const toneClass = statusToneClass(p.status_tone || "neutral");
+      const allInExtra = (p.status_tone === "all-in" || statusLabel === "all-in") ? "all-in-highlight" : "";
+      const optionExtra = (p.status_tone === "option" || statusLabel === "option") ? "option-highlight" : "";
+
       card.innerHTML = `
         <div class="player-left">
           ${menuHtml}
@@ -121,33 +215,188 @@
         </div>
         <div class="player-middle" id="cards-${p.id}"></div>
         <div class="player-right">
-          <div class="player-state-badge">${statusLabel}</div>
+          <div class="player-state-badge ${toneClass} ${allInExtra} ${optionExtra}">${statusLabel}</div>
           <div class="player-bet-value">${p.current_bet}</div>
         </div>
       `;
 
+      const previousPlayer = prevPlayerMap.get(p.id);
+      const previousCards = previousPlayer && Array.isArray(previousPlayer.cards) ? previousPlayer.cards : [];
+
       const cardRow = card.querySelector(`#cards-${p.id}`);
-      for (const cardValue of p.cards || []) {
-        cardRow.appendChild(cardNode(cardValue));
+      for (let index = 0; index < (p.cards || []).length; index += 1) {
+        const cardValue = p.cards[index];
+        const prevCard = previousCards[index];
+        const animate = !!prevState
+          && shouldAnimateReveal(`hole:${p.id}`, currentHandKey(state), index, prevCard, cardValue);
+        cardRow.appendChild(cardNode(cardValue, { animate }));
       }
 
       playersEl.appendChild(card);
     }
   }
 
-  function renderCommunity(cards) {
-    communityEl.innerHTML = "";
-    for (const c of cards) {
-      communityEl.appendChild(cardNode(c));
+  function renderCommunity(state, cards, prevState) {
+    const previousCards = prevState && Array.isArray(prevState.community_cards) ? prevState.community_cards : [];
+    const runoutStart = Number.isFinite(Number(state && state.runout_start_board_count))
+      ? Number(state.runout_start_board_count)
+      : null;
+    const targetSignature = `${currentHandKey(state)}|${cards.join(",")}`;
+
+    if (boardAnimationState.inFlight && boardAnimationState.targetSignature === targetSignature) {
+      return;
     }
+
+    clearBoardRevealTimers();
+
+    const displayCards = [];
+    const pendingRevealIndexes = [];
+
+    const paintCommunity = (options = {}) => {
+      const flipIndex = Number.isInteger(options.flipIndex) ? options.flipIndex : -1;
+      const backIntroIndex = Number.isInteger(options.backIntroIndex) ? options.backIntroIndex : -1;
+      communityEl.innerHTML = "";
+      for (let i = 0; i < displayCards.length; i += 1) {
+        const item = displayCards[i];
+        if (item.phase === "front") {
+          communityEl.appendChild(cardNode(item.value, { animate: flipIndex === i }));
+        } else if (item.phase === "back") {
+          communityEl.appendChild(cardNode("hidden", { backIntro: backIntroIndex === i }));
+        } else {
+          communityEl.appendChild(communityPlaceholderNode());
+        }
+      }
+    };
+
+    for (let index = 0; index < cards.length; index += 1) {
+      const cardValue = cards[index];
+      const prevCard = previousCards[index];
+      const isPreRunoutCard = runoutStart !== null && runoutStart >= 0 && index < runoutStart && !prevCard;
+      const animate = !!prevState
+        && !isPreRunoutCard
+        && shouldAnimateReveal("board", currentHandKey(state), index, prevCard, cardValue);
+
+      displayCards.push({
+        value: cardValue,
+        phase: animate ? "queued" : "front",
+      });
+      if (animate) {
+        pendingRevealIndexes.push(index);
+      }
+    }
+
+    const isFlopBatchReveal = previousCards.length === 0
+      && cards.length === 3
+      && pendingRevealIndexes.length === 3
+      && pendingRevealIndexes.every((value, index) => value === index);
+
+    if (pendingRevealIndexes.length) {
+      displayCards[pendingRevealIndexes[0]].phase = "back";
+    }
+
+    if (pendingRevealIndexes.length) {
+      paintCommunity({ backIntroIndex: pendingRevealIndexes[0] });
+    } else {
+      paintCommunity();
+    }
+
+    if (!pendingRevealIndexes.length) {
+      boardAnimationState = { targetSignature, inFlight: false };
+      return;
+    }
+
+    boardAnimationState = { targetSignature, inFlight: true };
+    let cumulativeDelayMs = 0;
+
+    if (isFlopBatchReveal) {
+      // Flop batch reveal is two-stage: show 3 backs first, then flip left-to-right.
+      for (let queuePos = 1; queuePos < pendingRevealIndexes.length; queuePos += 1) {
+        const index = pendingRevealIndexes[queuePos];
+        queueBoardTimer(() => {
+          displayCards[index].phase = "back";
+          paintCommunity({ backIntroIndex: index });
+        }, queuePos * FLOP_BACK_STAGGER_MS);
+      }
+
+      cumulativeDelayMs = (pendingRevealIndexes.length - 1) * FLOP_BACK_STAGGER_MS;
+      cumulativeDelayMs += BOARD_BACK_DELAY_MS;
+
+      for (let queuePos = 0; queuePos < pendingRevealIndexes.length; queuePos += 1) {
+        const index = pendingRevealIndexes[queuePos];
+        queueBoardTimer(() => {
+          displayCards[index].phase = "front";
+          paintCommunity({ flipIndex: index });
+        }, cumulativeDelayMs);
+        cumulativeDelayMs += CARD_FLIP_MS;
+        if (queuePos < pendingRevealIndexes.length - 1) {
+          cumulativeDelayMs += BOARD_BACK_DELAY_MS;
+        }
+      }
+    } else {
+      for (let queuePos = 0; queuePos < pendingRevealIndexes.length; queuePos += 1) {
+        const index = pendingRevealIndexes[queuePos];
+        if (queuePos > 0) {
+          queueBoardTimer(() => {
+            displayCards[index].phase = "back";
+            paintCommunity({ backIntroIndex: index });
+          }, cumulativeDelayMs);
+        }
+
+        cumulativeDelayMs += BOARD_BACK_DELAY_MS;
+        queueBoardTimer(() => {
+          displayCards[index].phase = "front";
+          paintCommunity({ flipIndex: index });
+        }, cumulativeDelayMs);
+        cumulativeDelayMs += CARD_FLIP_MS;
+      }
+    }
+
+    queueBoardTimer(() => {
+      boardAnimationState = { targetSignature, inFlight: false };
+    }, cumulativeDelayMs);
   }
 
   function renderRoomInfo(state) {
-    roomInfoEl.innerHTML = `
+    roomInfoContentEl.innerHTML = `
       <div>玩家人数: ${state.player_count}/${state.max_players}</div>
       <div>起始筹码: ${state.starting_chips}</div>
       <div>大盲: ${state.big_blind}</div>
     `;
+  }
+
+  function setCopyFeedback(message, isError) {
+    if (!copyFeedbackEl) return;
+    copyFeedbackEl.textContent = message;
+    copyFeedbackEl.classList.toggle("error", !!isError);
+    if (copyFeedbackTimer) {
+      clearTimeout(copyFeedbackTimer);
+    }
+    copyFeedbackTimer = setTimeout(() => {
+      copyFeedbackEl.textContent = "";
+      copyFeedbackEl.classList.remove("error");
+    }, 1600);
+  }
+
+  async function copyRoomCode() {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(roomCode);
+      } else {
+        const temp = document.createElement("textarea");
+        temp.value = roomCode;
+        temp.style.position = "fixed";
+        temp.style.opacity = "0";
+        document.body.appendChild(temp);
+        temp.focus();
+        temp.select();
+        document.execCommand("copy");
+        document.body.removeChild(temp);
+      }
+      setCopyFeedback("房间码已复制", false);
+      alert("房间码已复制");
+    } catch (_) {
+      setCopyFeedback("复制失败，请手动复制", true);
+    }
   }
 
   function renderControls(state) {
@@ -170,6 +419,7 @@
       raiseSlider.disabled = true;
       raiseInput.disabled = true;
       raiseBtn.disabled = true;
+      sliderMeta = { hasOptions: false, min: 0, max: 0, step: 1 };
       return;
     }
 
@@ -179,6 +429,7 @@
     const minRaise = Number(state.controls.min_raise_to || 0);
     const maxRaise = Number(state.controls.max_raise_to || 0);
     const currentBet = Number(state.current_bet || 0);
+    const bigBlind = Math.max(1, Number(state.big_blind || 1));
 
     checkBtn.disabled = requiredCall !== 0;
     foldBtn.disabled = false;
@@ -193,45 +444,76 @@
     }
 
     const canRaise = maxRaise > currentBet;
-    const sliderMin = canRaise ? Math.min(minRaise, maxRaise) : 0;
-    const sliderMax = canRaise ? maxRaise : 0;
+    const rawSliderMin = canRaise ? Math.min(minRaise, maxRaise) : 0;
+    const rawSliderMax = canRaise ? maxRaise : 0;
+    const alignedSliderMin = canRaise ? ceilToStep(rawSliderMin, bigBlind) : 0;
+    const alignedSliderMax = canRaise ? floorToStep(rawSliderMax, bigBlind) : 0;
+    const sliderHasOptions = canRaise && alignedSliderMax >= alignedSliderMin;
 
-    raiseSlider.min = String(sliderMin);
-    raiseSlider.max = String(sliderMax);
-    raiseInput.min = String(sliderMin);
-    raiseInput.max = String(sliderMax);
+    sliderMeta = {
+      hasOptions: sliderHasOptions,
+      min: alignedSliderMin,
+      max: alignedSliderMax,
+      step: bigBlind,
+    };
 
-    raiseMinLabel.textContent = `最小: ${sliderMin}`;
-    raiseMaxLabel.textContent = `最大: ${sliderMax}`;
+    raiseSlider.step = String(bigBlind);
+    raiseInput.min = String(minRaise);
+    raiseInput.max = String(maxRaise);
 
-    raiseSlider.disabled = !canRaise;
+    raiseMinLabel.textContent = sliderHasOptions ? `滑块最小: ${alignedSliderMin}` : "滑块最小: --";
+    raiseMaxLabel.textContent = sliderHasOptions ? `滑块最大: ${alignedSliderMax}` : "滑块最大: --";
+
+    raiseSlider.disabled = !sliderHasOptions;
     raiseInput.disabled = !canRaise;
     raiseBtn.disabled = !canRaise;
 
-    if (canRaise) {
-      const seed = Number(raiseInput.value || raiseSlider.value || sliderMin);
-      setRaiseValue(seed || sliderMin);
-      if (maxRaise < minRaise) {
-        raiseInput.placeholder = `只能全下到 ${maxRaise}`;
-      } else {
-        raiseInput.placeholder = `加注到 ${minRaise}-${maxRaise}`;
+    if (sliderHasOptions) {
+      raiseSlider.min = String(alignedSliderMin);
+      raiseSlider.max = String(alignedSliderMax);
+      const seed = Number(raiseSlider.value || alignedSliderMin);
+      const clampedSeed = clamp(seed, alignedSliderMin, alignedSliderMax);
+      const snappedSeed = clamp(roundToStep(clampedSeed, bigBlind), alignedSliderMin, alignedSliderMax);
+      raiseSlider.value = String(snappedSeed);
+      if (!raiseInput.value) {
+        raiseInput.value = String(snappedSeed);
       }
-      updateRaiseMarks(state, sliderMin, sliderMax);
+      updateRaiseMarks(state, alignedSliderMin, alignedSliderMax, bigBlind);
+      raiseInput.placeholder = `加注到 ${minRaise}-${maxRaise}`;
+    } else if (canRaise) {
+      raiseSlider.min = "0";
+      raiseSlider.max = "0";
+      raiseSlider.value = "0";
+      raiseInput.placeholder = `滑块仅支持 ${bigBlind} 整数倍（输入框可自由输入）`;
+      updateRaiseMarks(state, 0, 0, bigBlind);
     } else {
       raiseInput.placeholder = "不可加注";
+      raiseSlider.min = "0";
+      raiseSlider.max = "0";
+      raiseSlider.value = "0";
+      updateRaiseMarks(state, 0, 0, bigBlind);
     }
   }
 
   function renderState(state) {
-    lastState = state;
+    const prevState = lastState;
+    const handKey = currentHandKey(state);
+    if (handKey !== revealHandKey) {
+      revealHandKey = handKey;
+      revealedCardKeys.clear();
+    }
+
     phaseEl.textContent = state.phase;
     potEl.textContent = String(state.pot);
     statusEl.textContent = state.status_message || "";
     resultEl.textContent = state.last_result || "";
-    renderCommunity(state.community_cards || []);
-    renderPlayers(state);
+
+    renderCommunity(state, state.community_cards || [], prevState);
+    renderPlayers(state, prevState);
     renderRoomInfo(state);
     renderControls(state);
+
+    lastState = state;
   }
 
   async function fetchStateOnce() {
@@ -253,11 +535,18 @@
   });
 
   leaveBtn.addEventListener("click", () => {
+    if (!confirm("确认退出当前房间？")) return;
     safeEmit("leave_room", { room_code: roomCode, player_id: playerId });
     if (!socket) {
       location.href = "/";
     }
   });
+
+  if (copyRoomCodeBtn) {
+    copyRoomCodeBtn.addEventListener("click", () => {
+      copyRoomCode();
+    });
+  }
 
   playersEl.addEventListener("click", (event) => {
     const target = event.target;
@@ -326,11 +615,15 @@
   });
 
   raiseInput.addEventListener("input", () => {
+    if (!sliderMeta.hasOptions) return;
     if (!raiseInput.value) return;
-    const min = Number(raiseSlider.min || 0);
-    const max = Number(raiseSlider.max || 0);
-    const next = clamp(Number(raiseInput.value), min, max);
-    raiseSlider.value = String(next);
+
+    const raw = Number(raiseInput.value);
+    if (!Number.isFinite(raw)) return;
+
+    const clamped = clamp(raw, sliderMeta.min, sliderMeta.max);
+    const snapped = clamp(roundToStep(clamped, sliderMeta.step), sliderMeta.min, sliderMeta.max);
+    raiseSlider.value = String(snapped);
   });
 
   actionButtons.addEventListener("click", (event) => {
